@@ -9,7 +9,7 @@ With a cable from the adapter straight to the PC, PCFS runs much faster and stea
 
 | File | What it is |
 |---|---|
-| `5usbe72e.ipx` | The build to put on the SD card. SHA-256 `3fbbd6625759c5687a4f653bd778734193b2d5adffdea09326da68abb2e01e03` |
+| `5usbe72e.ipx` | The build to put on the SD card. SHA-256 `610766af0ab822c7e3ff786565e1abdfeb3f34260bcd57fc3e04077de509c4fa` |
 | `source/main.c` | Its source |
 | `source/uhs.h` | USB host structures, from wafel_ax88772b |
 | `Makefile`, `build.sh`, `elf_rules`, `ccd00.specs`, `ccd00.ld`, `source/crt0.S` | The build. The rules, linker script and start-up code are an older copy of stroopwafel's example plugin, which this build needs to give exactly the `.ipx` above. |
@@ -39,10 +39,13 @@ All changes are made in RAM, in IOSU's USB Ethernet driver. Nothing on the conso
   autonegotiation, so the driver sees a fresh link-up even when the cable stayed connected.
 - **Console restarts.** When the driver takes the interface down, the plugin stops the receiver
   instead of turning it back on with the endpoints disabled, which hung many restarts.
-- **Sent data.** Each sent frame is moved 4 bytes to make room for the larger descriptor. The plugin
-  flushes the data cache over the whole frame; without that, some full-size frames went out with their
-  last bytes stale, and the chip's checksum offload hid the damage (it corrupted files written over
-  PCFS).
+- **Sent data.** Each sent frame is moved 4 bytes to make room for the larger descriptor, and the
+  plugin flushes the data cache over the whole frame. While a transfer is under way, the stock driver
+  packs the next frames back to back into one transfer; moving a frame there put it over the next
+  frame's header, so under load about one full-size frame in three went out with the next frame's
+  descriptor as its last 4 bytes. The chip's checksum offload made the PC accept them, so data
+  arrived damaged (PCFS writes, the Unity Profiler). The plugin therefore sends every frame as a
+  transfer of its own, as ASIX's Linux driver does.
 - **Receive speed.** After each receive the stock driver decides when to queue the next one. When
   transfers come in less than full, it waits up to about 4 ms first, which held PCFS to about 0.4 MB/s
   (its replies arrive 4 KB at a time). The plugin makes it queue the next receive at once. That made

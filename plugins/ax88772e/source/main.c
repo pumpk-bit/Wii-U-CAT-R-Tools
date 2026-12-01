@@ -64,6 +64,20 @@
 #define TX_HDR_DONE_STOCK 0xe59e1038u /* ldr r1, [lr, #56] */
 #define TX_LEN_OFF 0x40u
 
+/* TX batching in 0x123b87c8: while a bulk-out transfer is in flight, USBETH
+ * packs the next frames into one buffer, back to back: 4-byte header, the
+ * frame, padded to even, then the next header. Up to 128 frames (count at
+ * batch+0x38, checked here as cmp r5, #127) go out as one transfer. The
+ * AX88179A family needs an 8-byte descriptor, so tx_before moves each frame
+ * 4 bytes on, onto the next frame's header; that frame's descriptor then
+ * replaced the last 4 bytes of the one before. The chip's checksum offload
+ * made the PC accept them: under load about one full-size TCP segment in
+ * three reached it with a descriptor word as its last 4 bytes. The plugin
+ * makes a batch full at one frame, so every frame is a transfer of its own,
+ * as in ASIX's Linux driver. */
+#define TX_BATCH_CMP 0x123b8898u
+#define TX_BATCH_CMP_STOCK 0xe355007fu /* cmp r5, #127 */
+
 #define INT_CASE 0x123b95a0u
 #define INT_CASE_STOCK 0xe5973010u /* ldr r3, [r7, #16] */
 
@@ -1311,9 +1325,8 @@ static bool tx_before(trampoline_state *regs)
         /* The stock code cleans the data cache only over its own 4 + len
          * bytes before the USB DMA reads the buffer. The frame now ends 4
          * bytes later (plus any pad), and those bytes could still sit in the
-         * cache: about 1 in 5 full-size frames reached the PC with their last
-         * 4 bytes taken from stale memory (the chip's checksum offload made
-         * the TCP checksum match them), which corrupted PCFS writes. */
+         * cache. (The damaged frame ends seen with PCFS were mostly the
+         * batching problem described at TX_BATCH_CMP.) */
         ax_flush_dcache(ptr, 8u + len + 8u);
     } else {
         put_le32(ptr, len);
@@ -1329,6 +1342,17 @@ static bool tx_before(trampoline_state *regs)
              *(uint32_t *)(packet + TX_LEN_OFF), 0);
     }
     return false;
+}
+
+/* Hooked with hook_before_v2 on the batch's frame-count check. r5 is the
+ * number of frames already in the batch. A count over 127 takes the stock
+ * "batch is full" path: send the batch, start a new one, put the frame in
+ * that. r5 is loaded again on that path. */
+static bool tx_batch_before(trampoline_state *regs)
+{
+    if (ax179 && regs->r[5] > 0)
+        regs->r[5] = 128;
+    return false; /* run the original cmp */
 }
 
 static void probe_wrapper(void *context, UhsInterfaceProfile *profile)
@@ -1431,7 +1455,8 @@ void kern_main(void)
                  (write_bl >> 24) == 0xeb &&
                  bl_target(WRITE_CTRL_BL, write_bl) == CTRL_FN &&
                  word_at(RX_CASE) == RX_CASE_STOCK &&
-                 word_at(TX_HDR_DONE) == TX_HDR_DONE_STOCK;
+                 word_at(TX_HDR_DONE) == TX_HDR_DONE_STOCK &&
+                 word_at(TX_BATCH_CMP) == TX_BATCH_CMP_STOCK;
 
     if ((word_at(REGISTER_BL) >> 24) == 0xeb)
         trampoline_blreplace(REGISTER_BL, register_hook);
@@ -1453,6 +1478,9 @@ void kern_main(void)
     trampoline_hook_before(WRITE_SUBS, write_after);
     trampoline_hook_before_v2(RX_CASE, rx_before);
     trampoline_hook_before_v2(TX_HDR_DONE, tx_before);
+    /* Only together with tx_before: without one frame per transfer its move
+     * damages the frame before. */
+    trampoline_hook_before_v2(TX_BATCH_CMP, tx_batch_before);
     link_event_ok = word_at(LINK_EVENT_FN) == LINK_EVENT_STOCK;
     if (word_at(INT_CASE) == INT_CASE_STOCK)
         trampoline_hook_before(INT_CASE, int_before);
